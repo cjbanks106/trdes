@@ -411,78 +411,78 @@ export function useTradingBot(config: UseTradingBotConfig = {}) {
           // Release order lock
           orderInFlightRef.current = false;
           
+          const currentSettings = settingsRef.current;
           const profit = currentTradeRef.current.profit || 0;
           const isWin = profit > 0;
           
+          // Calculate new session state based on flowchart logic
+          const updatedSession = { ...sessionRef.current };
+          updatedSession.sessionPnL += profit;
+          
+          // MARTINGALE LOGIC: Strictly follow the flowchart
+          if (isWin) {
+            // WIN: Reset to initial stake for next trade
+            updatedSession.consecutiveLosses = 0;
+            updatedSession.currentStake = currentSettings.stake; // Reset to 0.50
+            
+            if (currentSettings.strategy === 'horizontal') {
+              updatedSession.horizontal.currentIndex++;
+            }
+          } else {
+            // LOSS: Multiply stake by multiplier for next trade
+            updatedSession.consecutiveLosses++;
+            updatedSession.totalLosses++;
+            // Apply multiplier: 0.50 -> 1.00 -> 2.00 -> 4.00, etc.
+            updatedSession.currentStake = updatedSession.currentStake * currentSettings.martingale;
+          }
+          
+          if (currentSettings.strategy === 'alternate') {
+            updatedSession.alternate.nextDirection = updatedSession.alternate.nextDirection === 0 ? 1 : 0;
+          }
+          
+          // Check stop conditions BEFORE updating state/session
+          let shouldStop = false;
+          let stopReason = '';
+          
+          if (currentSettings.takeProfit > 0 && updatedSession.sessionPnL >= currentSettings.takeProfit) {
+            shouldStop = true;
+            stopReason = 'Take profit reached';
+          }
+          if (currentSettings.stopLoss > 0 && updatedSession.sessionPnL <= -currentSettings.stopLoss) {
+            shouldStop = true;
+            stopReason = 'Stop loss reached';
+          }
+          if (currentSettings.maxConsecutiveLosses > 0 && !isWin && updatedSession.consecutiveLosses >= currentSettings.maxConsecutiveLosses) {
+            shouldStop = true;
+            stopReason = 'Max consecutive losses reached';
+          }
+          if (currentSettings.maxTotalLosses > 0 && !isWin && updatedSession.totalLosses >= currentSettings.maxTotalLosses) {
+            shouldStop = true;
+            stopReason = 'Max total losses reached';
+          }
+          
+          // 1. UPDATE TRADE LOG
           const completedTrade: Trade = {
             ...currentTradeRef.current as Trade,
             status: isWin ? 'Won' : 'Lost',
           };
           
-          // 1. UPDATE TRADE LOG
           setTrades(prev => [...prev, completedTrade]);
           config.onTradeComplete?.(completedTrade);
           config.onSoundPlay?.(isWin ? 'win' : 'loss');
 
           const executionTime = performance.now() - lastTradeTimeRef.current;
-          console.log('[BOT] Trade completed in', executionTime.toFixed(2), 'ms. Result:', isWin ? 'WIN' : 'LOSS');
-
-          const currentSettings = settingsRef.current;
+          console.log('[BOT] Trade completed in', executionTime.toFixed(2), 'ms. Result:', isWin ? 'WIN' : 'LOSS', '| Stake used:', currentTradeRef.current.stake, '| Next Stake:', updatedSession.currentStake);
           
-          setSession(prev => {
-            const newSession = { ...prev };
-            newSession.sessionPnL += profit;
-            
-            // 2. MARTINGALE LOGIC (Only after loss confirmation)
-            if (isWin) {
-              newSession.consecutiveLosses = 0;
-              newSession.currentStake = currentSettings.stake; // Reset immediately on win
-              
-              if (currentSettings.strategy === 'horizontal') {
-                newSession.horizontal.currentIndex++;
-              }
-            } else {
-              newSession.consecutiveLosses++;
-              newSession.totalLosses++;
-              // Trigger Martingale
-              newSession.currentStake *= currentSettings.martingale;
-            }
-            
-            if (currentSettings.strategy === 'alternate') {
-              newSession.alternate.nextDirection = newSession.alternate.nextDirection === 0 ? 1 : 0;
-            }
-            
-            return newSession;
-          });
-
+          // 2. UPDATE SESSION with calculated state
+          // CRITICAL: Update ref IMMEDIATELY so next trade uses correct stake
+          sessionRef.current = updatedSession;
+          setSession(updatedSession);
           setTradingStep('ready'); // Visual update
           setLastTradeResult(isWin ? 'win' : 'loss');
           
           currentTradeRef.current = null;
           currentContractRef.current = null;
-          
-          // Check stop conditions BEFORE scheduling next trade
-          const sess = sessionRef.current;
-          const sett = settingsRef.current;
-          let shouldStop = false;
-          let stopReason = '';
-          
-          if (sett.takeProfit > 0 && sess.sessionPnL + profit >= sett.takeProfit) {
-            shouldStop = true;
-            stopReason = 'Take profit reached';
-          }
-          if (sett.stopLoss > 0 && sess.sessionPnL + profit <= -sett.stopLoss) {
-            shouldStop = true;
-            stopReason = 'Stop loss reached';
-          }
-          if (sett.maxConsecutiveLosses > 0 && !isWin && sess.consecutiveLosses + 1 >= sett.maxConsecutiveLosses) {
-            shouldStop = true;
-            stopReason = 'Max consecutive losses reached';
-          }
-          if (sett.maxTotalLosses > 0 && !isWin && sess.totalLosses + 1 >= sett.maxTotalLosses) {
-            shouldStop = true;
-            stopReason = 'Max total losses reached';
-          }
           
           if (shouldStop) {
             console.log('[BOT] Auto-stop:', stopReason);
@@ -558,6 +558,15 @@ export function useTradingBot(config: UseTradingBotConfig = {}) {
     setIsPaused(false);
     setTradingStep('idle');
     
+    // Initialize session with correct starting stake from settings
+    setSession(prev => ({
+      ...prev,
+      currentStake: settingsRef.current.stake,
+      sessionPnL: 0,
+      consecutiveLosses: 0,
+      totalLosses: 0,
+    }));
+    
     // Subscribe to ticks if trade on each tick is enabled
     if (tradeOnEachTickRef.current) {
       console.log('[BOT] Trade on each tick mode - subscribing to ticks');
@@ -581,8 +590,13 @@ export function useTradingBot(config: UseTradingBotConfig = {}) {
     setIsPaused(prev => {
       const newPaused = !prev;
       console.log('[BOT] Pause toggled:', newPaused);
-      if (!newPaused && botStateRef.current === 'RUNNING') {
-        scheduleNextTradeRef.current();
+      isPausedRef.current = newPaused;
+      
+      // If resuming and not currently in a trade, schedule next trade immediately
+      if (!newPaused && botStateRef.current === 'RUNNING' && !orderInFlightRef.current) {
+        console.log('[BOT] Resuming - scheduling next trade');
+        // Use setTimeout to ensure ref is updated first
+        setTimeout(() => scheduleNextTradeRef.current(), 0);
       }
       return newPaused;
     });
